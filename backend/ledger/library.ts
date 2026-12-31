@@ -6,6 +6,7 @@ import { ensure, fail } from '../errors.ts';
 import { interchangeable, validateComponent } from '../graph/components.ts';
 import { validateValue } from '../graph/compile.ts';
 import { createRegistry } from '../graph/registry.ts';
+import type { RegisteredSpec } from '../graph/registry.ts';
 import type { Ledger } from './ledger.ts';
 
 const decode = <T>(row: { document?: unknown }): T => JSON.parse(String(row.document)) as T;
@@ -13,7 +14,8 @@ const decode = <T>(row: { document?: unknown }): T => JSON.parse(String(row.docu
 export class LibraryStore {
   private ledger: Ledger;
 
-  constructor(ledger: Ledger) { this.ledger = ledger; }
+  private readonly registered?: RegisteredSpec;
+  constructor(ledger: Ledger, registered?: RegisteredSpec) { this.ledger = ledger; this.registered = registered; }
 
   list(): Library {
     return {
@@ -52,7 +54,7 @@ export class LibraryStore {
       resolve: (candidate: Ref) => candidate.id === ref.id && candidate.revisionId === ref.revisionId ? entry : this.resolve(candidate),
       identity: (candidate: Ref) => this.identity(candidate),
     };
-    validateComponent(ref, candidates, createRegistry(undefined, candidates));
+    validateComponent(ref, candidates, createRegistry(undefined, candidates, this.registered));
     this.ledger.db.prepare('INSERT INTO component_revisions VALUES(?, ?, ?)')
       .run(ref.id, ref.revisionId, JSON.stringify(entry));
     return entry;

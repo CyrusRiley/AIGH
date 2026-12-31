@@ -18,5 +18,6 @@ export const starter: WorkflowRevision = {
   ],
 };
 export const starterLayout: Layout = {
-  positions: { input: { x: 25, y: 100 }, transform: { x: 240, y: 100 }, agent: { x: 455, y: 100 }, output: { x: 670, y: 100 } },
+  positions: { input: { x: 30, y: 150 }, transform: { x: 310, y: 150 }, agent: { x: 590, y: 110 }, output: { x: 990, y: 150 } },
+  notes: { agent: '样本校对' },
 };

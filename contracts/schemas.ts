@@ -30,8 +30,10 @@ const endpoint = object({ nodeId: id, portId: id });
 const source = vocabulary('deterministic', 'simulated', 'provider', 'system');
 const kind = vocabulary('data', 'program', 'agent', 'control', 'config');
 const issue = object({ code: id, path: { type: 'string' }, message: description });
-const states = vocabulary('CREATED', 'RUNNING', 'COMPLETED', 'FAILED', 'NEEDS_RECONCILIATION');
-const nodeStates = vocabulary('WAITING', 'READY', 'RUNNING', 'COMPLETED', 'FAILED', 'SKIPPED', 'UNKNOWN');
+const states = vocabulary('CREATED', 'RUNNING', 'COMPLETED', 'FAILED', 'NEEDS_RECONCILIATION',
+  'PAUSE_REQUESTED', 'PAUSED_MANUAL', 'PAUSED_QUOTA', 'WAITING_HUMAN', 'WAITING_BREAKPOINT');
+const nodeStates = vocabulary('WAITING', 'READY', 'RUNNING', 'COMPLETED', 'FAILED', 'SKIPPED', 'UNKNOWN',
+  'PAUSED', 'WAITING_HUMAN', 'WAITING_BREAKPOINT', 'WAITING_QUOTA');
 const primitive = object({ type: literal('primitive'), operation: id, revisionId: id });
 const valueSchema = { $ref: 'urn:workbench:value-schema:v1' };
 const values = dict({});
@@ -53,14 +55,15 @@ const port = object({
 }, ['semanticId', 'required', 'default', 'merge', 'configFieldId']);
 const contract = {
   semantic: object({ id, description }), inputs: array(port, 32), outputs: array(port, 32),
-  configFields: array(object({ id, schema: valueSchema, default: {}, required: bool }, ['default', 'required']), 32),
+  configFields: array(object({ id, schema: valueSchema, default: {}, required: bool, compileTime: bool }, ['default', 'required', 'compileTime']), 32),
   permissionsCeiling: array(id, 32),
 };
 const node = object({
   id, label: string, kind,
   implementation: { oneOf: [primitive, object({ type: literal('component'), ref })] },
   config: values, identityTemplate: ref, disabled: bool, container: object({ body: ref }), inputDefaults: values,
-}, ['identityTemplate', 'disabled', 'container', 'inputDefaults']);
+  priority: { type: 'integer', minimum: -100, maximum: 100 },
+}, ['identityTemplate', 'disabled', 'container', 'inputDefaults', 'priority']);
 const edge = object({
   id, source: endpoint, target: endpoint, kind: vocabulary('data', 'control', 'configuration'),
   transfer: { oneOf: [
@@ -90,7 +93,8 @@ export const schemas = {
   port,
   edge,
   exposedParamBinding: binding,
-  layout: object({ positions: dict(object({ x: num, y: num })), groups: array(object({ id, label: string, nodeIds: array(id, 80, 1) }), 32) }, ['groups']),
+  layout: object({ positions: dict(object({ x: num, y: num })), groups: array(object({ id, label: string, nodeIds: array(id, 80, 1) }), 32),
+    notes: dict({ type: 'string', maxLength: 240 }) }, ['groups', 'notes']),
   componentDefinition: object({ schemaVersion: version, componentId: id, name: string, kind }),
   componentRevision: object({
     schemaVersion: version, componentId: id, revisionId: id, ...contract,
@@ -131,15 +135,16 @@ export const schemas = {
     schemaVersion: version, id, activationId: id, number: positive, source,
     state: vocabulary('RUNNING', 'COMPLETED', 'FAILED', 'UNKNOWN', 'INTERRUPTED'), parentAttemptId: id,
     inputs: values, config: values, outputs: values, usage, startedAt: string, endedAt: string, error: issue,
-  }, ['parentAttemptId', 'outputs', 'usage', 'endedAt', 'error']),
+    phase: vocabulary('prepared', 'submitted', 'orchestrating'), executor: primitive, requestId: id,
+  }, ['parentAttemptId', 'outputs', 'usage', 'endedAt', 'error', 'phase', 'executor', 'requestId']),
   usage,
   capability: object({ id, availability: vocabulary('available', 'simulated', 'unavailable'), detail: description }),
   runEvent: { oneOf: [
     event('run.state', object({ state: states, result: dict(values), error: issue }, ['result', 'error'])),
     event('activation.state', object({ nodeId: id, state: nodeStates, outputs: values, usage, error: issue,
       elapsedMs: natural, inputs: values, config: values }, ['outputs', 'usage', 'error', 'elapsedMs', 'inputs', 'config'])),
-    event('edge.state', object({ edgeId: id, state: vocabulary('WAITING', 'AVAILABLE', 'DELIVERED', 'BLOCKED') })),
-    event('executor.progress', object({ message: description })),
+    event('edge.state', object({ edgeId: id, state: vocabulary('WAITING', 'AVAILABLE', 'TRANSFERRING', 'DELIVERED', 'SKIPPED', 'BLOCKED') })),
+    event('executor.progress', object({ message: description, completed: natural, total: positive }, ['completed', 'total'])),
   ] },
   error: object({ schemaVersion: version, error: object({ ...issue.properties, issues: array(issue) }, ['issues']) }),
 };

@@ -59,7 +59,7 @@ export function ComponentPanel({ entry, published, specs, describe, change, repo
       ? 'primitive:' + implementation.operation : 'reference:' + refKey(implementation.ref)}
       onChange={(event) => selectImplementation(event.target.value)}>
       <option value="subgraph">内部子图</option>
-      <optgroup label="基础实现">{specs.filter((spec) => !['loop', 'map'].includes(spec.implementation.operation)).map((spec) =>
+      <optgroup label="基础实现">{specs.filter((spec) => !['loop', 'map'].includes(spec.implementation.operation) && !spec.configFields.some((field) => field.compileTime)).map((spec) =>
         <option key={spec.implementation.operation} value={'primitive:' + spec.implementation.operation}>{spec.name}</option>)}</optgroup>
       <optgroup label="引用固定版本">{published.filter((item) => item.definition.componentId !== definition.componentId).map((item) => {
         const key = refKey({ id: item.revision.componentId, revisionId: item.revision.revisionId });
@@ -122,7 +122,7 @@ export function ComponentPanel({ entry, published, specs, describe, change, repo
                 { fieldId: field.id, targets: [...mapping?.targets ?? [], { nodeId, fieldId }] }] });
             }}><option value="">选择内部参数</option>
               {nodes.flatMap((node) => (describe(node)?.configFields ?? []).filter((internal) =>
-                !revision.exposedParamBindings.some((binding) => binding.targets.some((target) => target.nodeId === node.id && target.fieldId === internal.id)))
+                !internal.compileTime && !revision.exposedParamBindings.some((binding) => binding.targets.some((target) => target.nodeId === node.id && target.fieldId === internal.id)))
                 .map((internal) => <option key={node.id + ':' + internal.id} value={node.id + ':' + internal.id}>{node.label} · {internal.id}</option>))}
             </select>
           </div>;
@@ -141,7 +141,7 @@ export function ComponentPanel({ entry, published, specs, describe, change, repo
             exposedParamBindings: [...revision.exposedParamBindings, { fieldId, targets: [{ nodeId, fieldId: id }] }],
           });
         }}><option value="">从内部参数新建公开参数</option>
-          {nodes.flatMap((node) => (describe(node)?.configFields ?? []).filter((field) => !revision.exposedParamBindings
+          {nodes.flatMap((node) => (describe(node)?.configFields ?? []).filter((field) => !field.compileTime && !revision.exposedParamBindings
             .some((binding) => binding.targets.some((target) => target.nodeId === node.id && target.fieldId === field.id)))
             .map((field) => <option key={node.id + ':' + field.id} value={node.id + ':' + field.id}>{node.label} · {field.id}</option>))}
         </select>

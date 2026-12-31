@@ -45,6 +45,8 @@ export function migrate(db: DatabaseSync) {
   const migrations = [
     new URL('../../migrations/001_initial.sql', import.meta.url),
     new URL('../../migrations/002_library.sql', import.meta.url),
+    new URL('../../migrations/003_local.sql', import.meta.url),
+    new URL('../../migrations/004_schedule.sql', import.meta.url),
   ];
   transaction(db, () => {
     const current = Number(db.prepare('PRAGMA user_version').get()?.user_version);

@@ -2,20 +2,33 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Connection } from '@xyflow/react';
 import type {
-  Bootstrap, ComponentEntry, EdgeState, ErrorResponse, Graph, IdentityTemplate, Json, Layout, Library, NodeInstance,
+  Bootstrap, ComponentEntry, EdgeState, Graph, IdentityTemplate, Json, Layout, Library, NodeInstance,
   Ref, RunDetail, RunEvent, RunState, RunSummary, WorkflowRevision,
 } from '../contracts/model.ts';
-import { terminalRun, VERSION } from '../contracts/model.ts';
+import { edgeStateLabel, terminalRun, VERSION } from '../contracts/model.ts';
+import { fieldMappings } from '../contracts/structured.ts';
+import { toolOperation } from '../contracts/local.ts';
+import type { DataRevision, ToolEntry } from '../contracts/local.ts';
+import { api } from './api.ts';
+import { LocalPanel, ProgramDetails } from './local-panel.tsx';
+import type { LocalView } from './local-panel.tsx';
+import { mockReading, QuotaSelect, RunMonitor } from './run-controls.tsx';
+import type { QuotaPreset } from './run-controls.tsx';
 import { boundaryInput, boundaryOutput, Canvas, nodeStateLabel } from './canvas.tsx';
+import { dataRefs, refCaption } from './battery.tsx';
+import type { Activity } from './battery.tsx';
 import { ComponentPanel } from './component-panel.tsx';
+import { pixelarticonsLicense } from './icon-paths.ts';
 import {
   addEdge, agentExample, blankComponent, componentDependencies, edgeKind, encapsulate, implementationKey,
-  makeNode, readDraft, refKey, uid, useEdits, visibleSpec,
+  makeNode, mergeExample, readDraft, refKey, uid, useEdits, visibleSpec,
 } from './editor.ts';
 import type { Document } from './editor.ts';
 
 const runLabels: Record<RunState, string> = {
   CREATED: '已入队', RUNNING: '执行中', COMPLETED: '已完成', FAILED: '失败', NEEDS_RECONCILIATION: '待核对',
+  PAUSE_REQUESTED: '正在安全暂停', PAUSED_MANUAL: '已暂停', PAUSED_QUOTA: '待额度 · 模拟',
+  WAITING_HUMAN: '待人工审批', WAITING_BREAKPOINT: '断点已停住',
 };
 const pretty = (value: unknown) => JSON.stringify(value, null, 2);
 const eventTime = (at: string) => new Date(at).toLocaleTimeString('zh-CN', { hour12: false });
@@ -24,28 +37,21 @@ const noLayout: Layout = { positions: {} };
 const mainKey = 'workbench.workflow.v1';
 const componentKey = 'workbench.component.v1';
 type Preview = { entry: ComponentEntry; path: string[]; label: string };
-type Activity = Extract<RunEvent, { type: 'activation.state' }>['payload'];
+const appearanceKey = 'workbench.appearance.v1';
+const defaultAppearance = { crt: true, reduced: false, notes: false, types: false };
 
-async function api<T>(path: string, body?: unknown): Promise<T> {
-  const response = await fetch('/api/' + path, body === undefined ? undefined : {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-  });
-  if (!response.ok) {
-    const { error } = await response.json() as ErrorResponse;
-    throw new Error([error.message, error.path, error.issues?.[0]?.message].filter(Boolean).join(' · '));
-  }
-  return response.json() as Promise<T>;
-}
 function textEvent(event: RunEvent) {
   const prefix = event.instancePath?.length ? event.instancePath.join(' / ') + ' · ' : '';
   switch (event.type) {
     case 'run.state': return '运行 · ' + runLabels[event.payload.state];
     case 'activation.state': return (prefix || event.payload.nodeId + ' · ') + nodeStateLabel[event.payload.state];
-    case 'edge.state': return prefix + event.payload.edgeId + ' · ' + ({
-      WAITING: '等待', AVAILABLE: '输出可用', DELIVERED: '数据已交付', BLOCKED: '阻塞',
-    })[event.payload.state];
+    case 'edge.state': return prefix + event.payload.edgeId + ' · ' + edgeStateLabel[event.payload.state];
     case 'executor.progress': return prefix + event.payload.message;
   }
+}
+
+function OutputDetails({ label, value }: { label: string; value: unknown }) {
+  return <details className="output-details"><summary>{label}</summary><pre>{pretty(value)}</pre></details>;
 }
 
 export function App() {
@@ -63,12 +69,21 @@ export function App() {
   const [selection, setSelection] = useState<string[]>([]);
   const [selectedEdge, setSelectedEdge] = useState('');
   const [tab, setTab] = useState<'detail' | 'json'>('json');
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [timelineOpen, setTimelineOpen] = useState(false);
+  const [reviewSeq, setReviewSeq] = useState<number>();
+  const [appearance, setAppearance] = useState(() => ({ ...defaultAppearance, ...readDraft(appearanceKey, defaultAppearance) }));
   const [sourceEnabled, setSourceEnabled] = useState(true);
+  const [feedRevision, setFeedRevision] = useState(0);
+  const [draftBreakpoints, setDraftBreakpoints] = useState<string[][]>([]);
+  const [concurrency, setConcurrency] = useState(2);
+  const [quotaPreset, setQuotaPreset] = useState<QuotaPreset | 'off'>('off');
   const [streamState, setStreamState] = useState('未连接');
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState('');
+  const [local, setLocal] = useState<LocalView>();
   const [identityName, setIdentityName] = useState('');
   const cursor = useRef(0);
   const importing = useRef<HTMLInputElement>(null);
@@ -79,6 +94,9 @@ export function App() {
   }, []);
   const runId = run?.id;
   const refresh = useCallback(() => api<RunSummary[]>('runs').then(setRuns), []);
+  useEffect(() => {
+    try { localStorage.setItem(appearanceKey, JSON.stringify(appearance)); } catch { /* display settings remain usable for this session */ }
+  }, [appearance]);
 
   useEffect(() => {
     let alive = true;
@@ -96,6 +114,16 @@ export function App() {
     const after = cursor.current;
     setStreamState(after ? '补发中' : '连接中');
     let finished = false;
+    let active = true;
+    let snapshot: ReturnType<typeof setTimeout> | undefined;
+    const sync = () => {
+      clearTimeout(snapshot);
+      snapshot = setTimeout(() => {
+        void api<RunDetail>('runs/' + runId).then((item) => {
+          if (active) setRun((old) => old?.id === item.id ? item : old);
+        }).catch((error: Error) => { if (active) setError(error.message); });
+      }, 50);
+    };
     const feed = new EventSource('/api/runs/' + runId + '/events?after=' + after);
     feed.onopen = () => setStreamState('已连接');
     feed.onmessage = (message) => {
@@ -103,18 +131,24 @@ export function App() {
       if (event.schemaVersion !== VERSION || event.runId !== runId || event.seq <= cursor.current) return;
       cursor.current = event.seq;
       setEvents((previous) => [...previous, event]);
-      if (event.type !== 'run.state') return;
-      setState(event.payload.state);
-      if (terminalRun(event.payload.state)) {
-        finished = true;
-        feed.close();
-        setStreamState('记录已同步');
-        void refresh().catch((e: Error) => setError(e.message));
+      if (event.type === 'activation.state') sync();
+      if (event.type === 'run.state') {
+        const next = event.payload.state;
+        setState(next);
+        setRuns((old) => old.map((item) => item.id === runId ? { ...item, state: next } : item));
+        sync();
       }
     };
+    feed.addEventListener('done', () => {
+      finished = true;
+      feed.close();
+      setStreamState('记录已同步');
+      sync();
+      void refresh().catch((e: Error) => setError(e.message));
+    });
     feed.onerror = () => { if (!finished) setStreamState('正在重连'); };
-    return () => feed.close();
-  }, [runId, sourceEnabled, refresh]);
+    return () => { active = false; clearTimeout(snapshot); feed.close(); };
+  }, [runId, sourceEnabled, refresh, feedRevision]);
 
   const top = preview.at(-1);
   const building = screen === 'build' || !!top;
@@ -131,6 +165,8 @@ export function App() {
   const node = graph.nodes.find((item) => item.id === selection.at(-1));
   const spec = node && describe(node);
   const selectedWire = graph.edges.find((item) => item.id === selectedEdge);
+  const inputMapping = selectedEdge.startsWith('@input:') ? boundary?.boundaryInputs[Number(selectedEdge.slice(7))] : undefined;
+  const outputMapping = selectedEdge.startsWith('@output:') ? boundary?.boundaryOutputs[Number(selectedEdge.slice(8))] : undefined;
   const entryByRef = (ref: Ref) => library.components.find(({ revision }) => revision.componentId === ref.id && revision.revisionId === ref.revisionId);
   const currentHistory = building ? componentEdits : workflowEdits;
 
@@ -139,20 +175,70 @@ export function App() {
     if (ids.length) { setSelectedEdge(''); setTab('detail'); }
   }
   function resetSelection() { selectionCallback([]); setSelectedEdge(''); setRaw(undefined); }
+  function inspect(id?: string) {
+    if (id) select([id]);
+    setInspectorOpen(true);
+  }
   function loadRun(next: RunDetail) {
     cursor.current = 0;
+    setFeedRevision((value) => value + 1);
     setRun(next); setState(next.state); setEvents([]); setScreen('work'); setPreview([]);
-    setSourceEnabled(true); resetSelection(); setTab('detail');
+    setSourceEnabled(true); setReviewSeq(undefined); setTimelineOpen(true); resetSelection(); setTab('detail');
   }
   function mainDraft() {
     setRun(undefined); setScreen('work'); setPreview([]); setEvents([]); setState(undefined); setStreamState('未连接');
-    cursor.current = 0; resetSelection(); setError(''); setNotice(''); setTab('json');
+    cursor.current = 0; setReviewSeq(undefined); resetSelection(); setError(''); setNotice(''); setTab('json');
   }
   async function work(action: () => Promise<void>) {
     setBusy(true); setError(''); setNotice('');
     try { await action(); }
     catch (e) { setError(e instanceof Error ? e.message : '操作失败'); }
     finally { setBusy(false); }
+  }
+
+  async function refreshTools() {
+    const next = await api<Bootstrap>('bootstrap');
+    setBootstrap(next);
+    return next.nodes;
+  }
+
+  async function localExample(withApproval = false) {
+    if (!workflow || run || building) return;
+    const { tool, input } = await api<{ tool: ToolEntry; input: DataRevision }>('local/example', {});
+    const specs = await refreshTools();
+    const operation = toolOperation(tool.manifest.toolId);
+    const programSpec = specs.find((spec) => spec.implementation.operation === operation &&
+      spec.implementation.revisionId === tool.manifest.revisionId)!;
+    const source = { ...makeNode(specs.find((item) => item.implementation.operation === 'artifact-ref')!),
+      id: 'csv-input', config: { reference: JSON.parse(JSON.stringify(input.ref)) as Json } };
+    const program = { ...makeNode(programSpec), id: 'csv-program' };
+    const artifact = { ...makeNode(specs.find((item) => item.implementation.operation === 'artifact-output')!), id: 'csv-output' };
+    const summary = { ...makeNode(specs.find((item) => item.implementation.operation === 'output')!), id: 'csv-summary', label: '汇总预览' };
+    const ref = programSpec.outputs.find((port) => port.id === 'ref')!;
+    const summaryPort = programSpec.outputs.find((port) => port.id === 'summary')!;
+    const nodes = [source, program, artifact, summary];
+    const edges = [
+      addEdge({ nodeId: source.id, portId: 'ref' }, { nodeId: program.id, portId: 'ref' }, ref),
+      addEdge({ nodeId: program.id, portId: 'ref' }, { nodeId: artifact.id, portId: 'ref' }, ref),
+      addEdge({ nodeId: program.id, portId: 'summary' }, { nodeId: summary.id, portId: 'value' }, summaryPort),
+    ];
+    const positions: Layout['positions'] = { [source.id]: { x: 65, y: 178 }, [program.id]: { x: 245, y: 130 },
+      [artifact.id]: { x: 550, y: 38 }, [summary.id]: { x: 550, y: 420 } };
+    if (withApproval) {
+      const approval = specs.find((item) => item.implementation.operation === 'human-approval')!;
+      const agent = specs.find((item) => item.implementation.operation === 'mock-agent')!;
+      nodes.push({ ...makeNode(approval), id: 'approval' }, { ...makeNode(agent), id: 'review-agent' });
+      positions.approval = { x: 550, y: 215 };
+      positions['review-agent'] = { x: 850, y: 210 };
+      edges.push(addEdge({ nodeId: program.id, portId: 'summary' }, { nodeId: 'approval', portId: 'value' }, summaryPort),
+        addEdge({ nodeId: program.id, portId: 'summary' }, { nodeId: 'review-agent', portId: 'value' }, summaryPort),
+        addEdge({ nodeId: 'approval', portId: 'go' }, { nodeId: 'review-agent', portId: 'when' }, approval.outputs[0]));
+    } else positions[summary.id].y = 282;
+    workflowEdits.edit({ workflow: { ...workflow, name: withApproval ? '持久调度与人工审批' : '本地 CSV 求和', nodes, edges },
+      layout: { positions } });
+    setDraftBreakpoints([]);
+    resetSelection();
+    setNotice('已登记示例数据和工具，可运行草稿');
   }
   function updateGraph(nextGraph: Graph, nextLayout = layout, revisionPatch: Partial<ComponentEntry['revision']> = {}) {
     setRaw(undefined);
@@ -169,8 +255,30 @@ export function App() {
     if (!editable) return;
     updateGraph({ ...graph, nodes: graph.nodes.map((item) => item.id === id ? change(item) : item) });
   }
+  function updateSetting(id: string, key: string, value: Json) {
+    const instance = graph.nodes.find((item) => item.id === id);
+    if (key === 'fields' && instance?.implementation.type === 'primitive' && instance.implementation.operation === 'decode-structure') {
+      const fields = fieldMappings(value);
+      if (!fields) { setError('输出字段需要唯一 ID、名称、类型和有效的 JSON Pointer'); return; }
+      const old = fieldMappings(instance.config.fields ?? describe(instance)?.configFields.find((field) => field.id === 'fields')?.default) ?? [];
+      const inUse = new Set([
+        ...graph.edges.filter(({ source }) => source.nodeId === id).map(({ source }) => source.portId),
+        ...boundary?.boundaryOutputs.filter(({ source }) => source.nodeId === id).map(({ source }) => source.portId) ?? [],
+      ]);
+      const changed = old.find((field) => inUse.has(field.id) && !fields.some((next) => next.id === field.id && next.kind === field.kind));
+      if (changed) { setError('请先移除或重新映射输出「' + changed.label + '」的连线，再更改其类型或删除字段'); return; }
+      setError('');
+    }
+    updateNode(id, (item) => item.config[key] === value ? item : { ...item, config: { ...item.config, [key]: value } });
+  }
+  function changeNote(id: string, value: string) {
+    if (!editable) return;
+    const notes = { ...layout.notes };
+    if (value.trim()) notes[id] = value; else delete notes[id];
+    updateGraph(graph, { ...layout, notes });
+  }
   function newComponent(entry: ComponentEntry) {
-    componentEdits.reset(entry); setScreen('build'); setPreview([]); resetSelection(); setTab('detail');
+    componentEdits.reset(entry); setScreen('build'); setPreview([]); resetSelection(); setTab('detail'); setInspectorOpen(true);
   }
   function openNode(item: NodeInstance) {
     const ref = item.implementation.type === 'component' ? item.implementation.ref : item.container?.body;
@@ -186,7 +294,7 @@ export function App() {
       chain.push({ entry: fixed, path, label: fixed.definition.name });
       target = fixed.revision.implementation;
     }
-    setPreview([...preview, ...chain]); resetSelection(); setTab('detail');
+    setPreview([...preview, ...chain]); resetSelection(); setTab('detail'); setInspectorOpen(false);
   }
   const canOpen = (item: NodeInstance) => item.implementation.type === 'component' || !!item.container;
 
@@ -252,6 +360,7 @@ export function App() {
       const nextLayout = {
         positions: Object.fromEntries(Object.entries(layout.positions).filter(([id]) => keep(id))),
         groups: layout.groups?.map((group) => ({ ...group, nodeIds: group.nodeIds.filter(keep) })).filter((group) => group.nodeIds.length),
+        notes: Object.fromEntries(Object.entries(layout.notes ?? {}).filter(([id]) => keep(id))),
       };
       updateGraph({ nodes: graph.nodes.filter(({ id }) => keep(id)), edges: graph.edges.filter(({ source, target }) =>
         keep(source.nodeId) && keep(target.nodeId)) }, nextLayout, boundary ? {
@@ -272,11 +381,13 @@ export function App() {
       .map((edge) => ({ ...edge, id: uid(), source: { ...edge.source, nodeId: map.get(edge.source.nodeId)! },
         target: { ...edge.target, nodeId: map.get(edge.target.nodeId)! } }));
     const positions = { ...layout.positions };
+    const notes = { ...layout.notes };
     for (const [old, next] of map) {
       const point = layout.positions[old] ?? { x: 100, y: 120 };
       positions[next] = { x: point.x + 35, y: point.y + 175 };
+      if (Object.hasOwn(notes, old)) notes[next] = notes[old];
     }
-    updateGraph({ nodes: [...graph.nodes, ...copies], edges: [...graph.edges, ...edges] }, { ...layout, positions });
+    updateGraph({ nodes: [...graph.nodes, ...copies], edges: [...graph.edges, ...edges] }, { ...layout, positions, notes });
     select(copies.map(({ id }) => id));
   }
   function toggleGroup() {
@@ -291,7 +402,8 @@ export function App() {
     await work(async () => {
       const next = raw === undefined ? workflow : JSON.parse(raw) as WorkflowRevision;
       if (start) {
-        const nextRun = await api<RunDetail>('runs', { workflow: next, layout, targets });
+        const nextRun = await api<RunDetail>('runs', { workflow: next, layout, targets,
+          schedule: { concurrency, breakpoints: draftBreakpoints, quota: quotaPreset === 'off' ? undefined : mockReading(quotaPreset) } });
         if (raw !== undefined) workflowEdits.edit({ workflow: next, layout });
         loadRun(nextRun); await refresh();
       } else {
@@ -299,6 +411,24 @@ export function App() {
         if (raw !== undefined) workflowEdits.edit({ workflow: next, layout });
         setRaw(undefined); setNotice('图已通过后端编译');
       }
+    });
+  }
+
+  function control(body: Record<string, unknown>) {
+    if (!run) return;
+    void work(async () => {
+      const next = await api<RunDetail>('runs/' + run.id + '/control', body);
+      setRun(next); setState(next.state);
+      if (state && terminalRun(state) && !terminalRun(next.state)) setFeedRevision((value) => value + 1);
+      await refresh();
+    });
+  }
+
+  function force() {
+    if (!run || !selection.length) return;
+    void work(async () => {
+      loadRun(await api<RunDetail>('runs/' + run.id + '/force', { targets: selection }));
+      await refresh();
     });
   }
   async function publish() {
@@ -388,50 +518,111 @@ export function App() {
 
   const activity: Record<string, Activity> = Object.create(null);
   const edgeStatuses: Record<string, EdgeState> = Object.create(null);
-  let result = run?.result;
+  let result = reviewSeq === undefined ? run?.result : undefined;
+  let displayedState = reviewSeq === undefined ? state : undefined;
   const scopePath = (top?.path ?? []).join('/');
   const iterationIndex = top?.path.findLastIndex((part) => /^iteration-\d+$/.test(part)) ?? -1;
   const iterations = top && iterationIndex >= 0 ? [...new Set(events.map((event) => event.instancePath ?? [])
     .filter((path) => path.slice(0, iterationIndex).join('/') === top.path.slice(0, iterationIndex).join('/'))
     .map((path) => path[iterationIndex]).filter((part) => /^iteration-\d+$/.test(part)))].sort((a, b) =>
       Number(a.slice(10)) - Number(b.slice(10))) : [];
-  const showRuntime = !!run && (!building || !!top);
+  const showRuntime = !!run && (!building || !!top?.path.length);
   if (showRuntime) {
     for (const item of run.activations) {
       if (item.instancePath.slice(0, -1).join('/') !== scopePath) continue;
-      const attempt = run.attempts.findLast((entry) => entry.activationId === item.id);
-      activity[item.nodeId] = { nodeId: item.nodeId, state: item.state, config: attempt?.config, outputs: attempt?.outputs, usage: attempt?.usage };
+      const attempt = reviewSeq === undefined ? run.attempts.findLast((entry) => entry.activationId === item.id) : undefined;
+      activity[item.nodeId] = { nodeId: item.nodeId, state: reviewSeq === undefined ? item.state : 'WAITING',
+        attemptId: attempt?.id,
+        inputs: attempt?.inputs, config: attempt?.config, outputs: attempt?.outputs, usage: attempt?.usage,
+        elapsedMs: attempt?.endedAt ? Math.max(0, Date.parse(attempt.endedAt) - Date.parse(attempt.startedAt)) : undefined };
+    }
+    if (top) {
+      const finished = events.findLast((event) => event.type === 'activation.state' &&
+        (reviewSeq === undefined || event.seq <= reviewSeq) && event.instancePath?.join('/') === scopePath && event.payload.outputs);
+      const current = run.activations.find((item) => item.instancePath.join('/') === scopePath);
+      const snapshot = reviewSeq === undefined ? run.attempts.findLast((attempt) => attempt.activationId === current?.id)?.outputs : undefined;
+      const outputs = finished?.type === 'activation.state' ? finished.payload.outputs : snapshot;
+      result = outputs ? { [top.entry.definition.name]: outputs } : undefined;
     }
     for (const event of events) {
-      if (event.type === 'activation.state' && event.instancePath?.slice(0, -1).join('/') === scopePath) activity[event.payload.nodeId] = event.payload;
+      if (reviewSeq !== undefined && event.seq > reviewSeq) break;
+      if (event.type === 'activation.state' && event.instancePath?.slice(0, -1).join('/') === scopePath) {
+        const priorProgress = activity[event.payload.nodeId]?.progress;
+        activity[event.payload.nodeId] = { ...event.payload, attemptId: event.attemptId,
+          progress: ['COMPLETED', 'SKIPPED', 'FAILED'].includes(event.payload.state) ? undefined : priorProgress };
+      }
       if (event.type === 'edge.state' && (event.instancePath ?? []).join('/') === scopePath) edgeStatuses[event.payload.edgeId] = event.payload.state;
-      if (event.type === 'run.state' && event.payload.result) result = event.payload.result;
+      if (event.type === 'run.state') {
+        displayedState = event.payload.state;
+        if (!top && event.payload.result) result = event.payload.result;
+      }
+      if (event.type === 'executor.progress' && event.instancePath?.slice(0, -1).join('/') === scopePath &&
+          event.payload.completed !== undefined && event.payload.total !== undefined) {
+        const id = event.instancePath?.at(-1);
+        if (id && activity[id]) activity[id] = { ...activity[id], progress: { completed: event.payload.completed, total: event.payload.total } };
+      }
     }
   }
   const nodeActivity = node && activity[node.id];
   const edgeSource = selectedWire && activity[selectedWire.source.nodeId];
-  const terminalSeen = events.some((event) => event.type === 'run.state' && terminalRun(event.payload.state));
+  const terminalSeen = !!state && terminalRun(state);
+  const breakpointPaths = run?.schedule?.breakpoints ?? draftBreakpoints;
+  const selectedPaths = selection.map((id) => [...(top?.path ?? []), id]);
+  const isSelectedPath = (path: string[]) => selectedPaths.some((selected) => selected.join('/') === path.join('/'));
+  const hasBreakpoints = selectedPaths.length > 0 && selectedPaths.every((path) =>
+    breakpointPaths.some((entry) => entry.join('/') === path.join('/')));
+  function toggleBreakpoint() {
+    const paths = hasBreakpoints ? breakpointPaths.filter((path) => !isSelectedPath(path)) :
+      [...breakpointPaths.filter((path) => !isSelectedPath(path)), ...selectedPaths];
+    if (run) control({ action: 'breakpoints', breakpoints: paths }); else setDraftBreakpoints(paths);
+  }
+  const paused = displayedState === 'PAUSED_MANUAL' || displayedState === 'PAUSED_QUOTA' ||
+    displayedState === 'WAITING_HUMAN' || displayedState === 'WAITING_BREAKPOINT';
   const displayTitle = building ? component?.definition.name ?? '组件构建画布' : workflow?.name ?? '工作流画布';
   const showEditor = building ? !!component : !!workflow;
   const serialized = building ? component : workflow;
   const palette = [
-    ...(bootstrap?.nodes.map((item) => ({ name: item.name, key: implementationKey(item.implementation), tag: item.kind })) ?? []),
+    ...(bootstrap?.nodes.filter((item) => !item.implementation.operation.startsWith('tool.'))
+      .map((item) => ({ name: item.name, key: implementationKey(item.implementation), tag: item.kind })) ?? []),
     ...library.components.map((item) => ({
       name: item.definition.name, key: 'component:' + refKey({ id: item.revision.componentId, revisionId: item.revision.revisionId }),
       tag: item.revision.revisionId.slice(0, 6),
     })),
   ].filter((item) => (item.name + item.tag).toLowerCase().includes(paletteQuery.toLowerCase()));
+  const categories = [['data', '数据'], ['config', '配置与参数'], ['program', '程序'], ['agent', 'Agent'],
+    ['control', '控制'], ['saved', '已发布组件']] as const;
   const groupSelected = layout.groups?.some((group) => group.nodeIds.some((id) => selection.includes(id)));
+  useEffect(() => {
+    const handle = (event: KeyboardEvent) => {
+      if ((event.target as HTMLElement | null)?.closest('input,textarea,select,[contenteditable=true]')) return;
+      const command = event.ctrlKey || event.metaKey;
+      if (event.key === 'Escape' && local) { setLocal(undefined); return; }
+      if (event.key === 'Escape' && inspectorOpen) { setInspectorOpen(false); return; }
+      if (!editable) return;
+      if (command && event.key.toLowerCase() === 's') { event.preventDefault(); saveDraft(); }
+      if (command && ['z', 'y'].includes(event.key.toLowerCase())) {
+        event.preventDefault();
+        if (event.shiftKey || event.key.toLowerCase() === 'y') currentHistory.redo(); else currentHistory.undo();
+        setRaw(undefined);
+      }
+      if (event.key === 'Delete' && (selection.length || selectedEdge)) {
+        event.preventDefault(); deleteSelected();
+      }
+    };
+    window.addEventListener('keydown', handle);
+    return () => window.removeEventListener('keydown', handle);
+  });
 
-  return <div className="shell">
+  return <div className="shell" data-crt={appearance.crt} data-reduced={appearance.reduced}
+    data-notes={appearance.notes} data-port-types={appearance.types} data-review={reviewSeq !== undefined} data-scheduler-paused={paused}>
     <header className="topbar">
-      <div className="brand"><span className="brand-icon" aria-hidden="true">⌘</span><div><h1>科研工作台</h1><small>本地工作区</small></div></div>
+      <div className="brand"><span className="brand-icon" aria-hidden="true">GH</span><h1>科研工作台</h1></div>
       <nav className="screen-tabs" aria-label="画布切换">
         <button className={!building ? 'current' : ''} onClick={() => { setScreen('work'); setPreview([]); resetSelection(); }}>工作流 A</button>
         <button className={building ? 'current' : ''} onClick={() => { setScreen('build'); setPreview([]); resetSelection(); setTab('detail'); }}>组件构建 B</button>
       </nav>
       <div className="top-actions">
-        <span className="local-state"><i />{bootstrap ? '本地服务已连接' : '正在连接本地服务'}</span>
+        <span className="local-state"><i />{bootstrap ? '本地 · Agent 模拟' : '正在连接本地服务'}</span>
         <button disabled={busy || !workflow} onClick={mainDraft}>返回草稿</button>
         {building ? <button className="primary" disabled={busy || !component || !!top} onClick={() => void publish()}>发布修订</button>
           : <button className="primary" disabled={busy || !workflow || !!run} onClick={() => void submit(true)}>运行草稿</button>}
@@ -439,6 +630,10 @@ export function App() {
     </header>
     <div className="workspace">
       <aside className="sidebar">
+        <div className="local-links">
+          <button onClick={() => setLocal({ mode: 'data' })}>本地数据</button>
+          <button onClick={() => setLocal({ mode: 'tools' })}>工具库</button>
+        </div>
         <div className="section-heading"><h2>{building ? '组件库' : '工作流'}</h2></div>
         {building ? <div className="stack">
           <button disabled={!bootstrap} onClick={() => bootstrap && newComponent(agentExample(bootstrap.nodes))}>新建双 Agent 组件</button>
@@ -450,12 +645,12 @@ export function App() {
         </div> : <button className={'template ' + (!run ? 'active' : '')} disabled={!workflow || busy} onClick={mainDraft}>
           <strong>{workflowEdits.current?.workflow.name ?? '加载中'}</strong><small>当前草稿</small>
         </button>}
-        <div className="section-heading history"><h2>节点库</h2></div>
-        <input className="palette-search" aria-label="搜索节点" placeholder="搜索节点" value={paletteQuery} onChange={(event) => setPaletteQuery(event.target.value)} />
-        <div className="palette">{palette.map((item) => <button key={item.key} disabled={!editable} draggable={editable}
-          onDragStart={(event) => event.dataTransfer.setData('application/workbench-node', item.key)} onClick={() => addNode(item.key)}>
-          <span>{item.name}</span><small>{item.tag}</small>
-        </button>)}</div>
+        {!building && <button className="template" disabled={!!run || busy || !bootstrap || !workflow} onClick={() => {
+          if (!bootstrap || !workflow) return;
+          workflowEdits.edit(mergeExample(bootstrap.nodes, workflow)); resetSelection(); setError('');
+        }}>多输入汇合示例</button>}
+        {!building && <button className="template" disabled={!!run || busy || !workflow} onClick={() => void work(() => localExample())}>本地 CSV 求和示例</button>}
+        {!building && <button className="template" disabled={!!run || busy || !workflow} onClick={() => void work(() => localExample(true))}>持久调度示例</button>}
         <div className="section-heading history"><h2>运行历史</h2><span>{runs.length}</span></div>
         {runs.length === 0 && <p className="muted">暂无运行</p>}
         <div className="history-list">
@@ -469,8 +664,8 @@ export function App() {
         <section className="graph-panel" aria-label="工作流画布">
           <div className="graph-head">
             <div><h2>{displayTitle}</h2><p>{graph.nodes.length} 个节点 · {graph.edges.length} 条连线 {run && !building ? '· 修订 ' + run.revisionId.slice(0, 8) : ''}</p></div>
-            <span className={'run-state ' + (state === 'COMPLETED' && run && !building ? 'ok' : '')}>
-              {top ? '固定修订 ' + top.entry.revision.revisionId.slice(0, 8) : run && state && !building ? runLabels[state] : '草稿'}
+            <span className={'run-state ' + (displayedState === 'COMPLETED' && run && !building ? 'ok' : '')}>
+              {top ? '固定修订 ' + top.entry.revision.revisionId.slice(0, 8) : run && displayedState && !building ? runLabels[displayedState] : '草稿'}
             </span>
           </div>
           {top && <nav className="breadcrumbs" aria-label="组件层级">
@@ -494,48 +689,93 @@ export function App() {
             }}>{selection.length && graph.nodes.filter((item) => selection.includes(item.id)).every((item) => item.disabled) ? '启用' : '禁用'}</button>
             <button disabled={!editable || (!groupSelected && selection.length < 2)} onClick={toggleGroup}>{groupSelected ? '取消分组' : '分组'}</button>
             <button disabled={!editable || !selection.length} onClick={() => newComponent(encapsulate(graph, layout, selection, describe))}>封装所选</button>
-            {building && !top && component && <button onClick={() => { resetSelection(); setTab('detail'); }}>组件接口</button>}
+            {building && !top && component && <button onClick={() => { resetSelection(); setTab('detail'); inspect(); }}>组件接口</button>}
             <button disabled={busy || !editable || building || !selection.length} onClick={() => void submit(true, selection)}>运行选中</button>
-            <button disabled title="持久暂停和续跑在第 4 阶段接入">暂停</button>
+            {state && ['PAUSED_MANUAL', 'PAUSED_QUOTA', 'WAITING_BREAKPOINT'].includes(state) ?
+              <button disabled={busy || reviewSeq !== undefined} onClick={() => control({ action: 'resume' })}>继续</button> :
+              <button disabled={!run || busy || reviewSeq !== undefined || terminalSeen || state === 'PAUSE_REQUESTED'}
+                onClick={() => control({ action: 'pause' })}>暂停</button>}
+            <button disabled={busy || !selection.length || reviewSeq !== undefined || (run ? terminalSeen : building)}
+              onClick={toggleBreakpoint}>{hasBreakpoints ? '取消断点' : '设为断点'}</button>
+            {run && !building && terminalSeen && <button disabled={busy || !selection.length || reviewSeq !== undefined} onClick={force}>强制重算选中</button>}
             <button disabled={!showEditor || !!top || (!!run && !building)} onClick={saveDraft}>保存草稿</button>
             <button onClick={() => importing.current?.click()}>导入</button>
             <button disabled={!showEditor} onClick={exportDraft}>导出</button>
+            <button type="button" aria-expanded={inspectorOpen} onClick={() => setInspectorOpen(!inspectorOpen)}>{inspectorOpen ? '关闭检查器' : '打开检查器'}</button>
             <input ref={importing} type="file" accept=".json,application/json" hidden onChange={(event) => {
               const file = event.currentTarget.files?.[0];
               if (file) void importDraft(file);
               event.currentTarget.value = '';
             }} />
           </div>
+          {!run && !building && <details className="schedule-panel">
+            <summary>调度设置</summary>
+            <div className="editor-actions">
+              <label>并发上限 <select value={concurrency} onChange={(event) => setConcurrency(Number(event.target.value))}>
+                {[1, 2, 3, 4].map((number) => <option key={number}>{number}</option>)}</select></label>
+              <QuotaSelect value={quotaPreset} set={setQuotaPreset} optional />
+              {!!draftBreakpoints.length && <span>断点 {draftBreakpoints.length}</span>}
+            </div>
+          </details>}
+          {showRuntime && run && state && <RunMonitor key={run.id} run={run} state={state} control={control} busy={busy || reviewSeq !== undefined} />}
+          <div className="view-options" aria-label="画布显示">
+            {([['crt', 'CRT 滤镜'], ['reduced', '减少动效'], ['types', '端口类型'], ['notes', '显示备注']] as const).map(([key, label]) =>
+              <label key={key}><input type="checkbox" checked={appearance[key]} onChange={(event) => {
+                const checked = event.currentTarget.checked;
+                setAppearance((previous) => ({ ...previous, [key]: checked }));
+              }} />{label}</label>)}
+          </div>
           <div className="canvas-area" ref={canvasBounds}>{showEditor && bootstrap && <Canvas
-            key={top ? 'preview:' + top.entry.revision.revisionId + ':' + scopePath : building ? 'component:' + component?.definition.componentId : runId ?? 'workflow'}
+            key={top ? 'preview:' + top.entry.revision.revisionId + ':' + scopePath : building ? 'component:' + component?.definition.componentId : runId ?? workflow?.workflowId}
             graph={graph} layout={layout} resolve={describe} boundary={boundary} registerCoordinates={registerCoordinates}
-            activity={activity} edgeStatuses={edgeStatuses} selected={selection} onSelect={select}
-            onEdge={(id) => { setSelectedEdge(id); if (id) { selectionCallback([]); setTab('detail'); } }}
+            activity={activity} edgeStatuses={edgeStatuses} selected={selection} selectedEdge={selectedEdge} onSelect={select} onInspect={inspect}
+            onEdge={(id) => { setSelectedEdge(id); if (id) { selectionCallback([]); setTab('detail'); inspect(); } }}
             canOpen={canOpen} onOpen={openNode} onConnect={editable ? connect : undefined}
             onDrop={editable ? addNode : undefined} onMove={editable ? (positions) => updateGraph(graph, { ...layout, positions: { ...layout.positions, ...positions } }) : undefined}
-            onValue={editable ? (id, key, value) => updateNode(id, (item) =>
-              item.config[key] === value ? item : { ...item, config: { ...item.config, [key]: value } }) : undefined}
+            onValue={editable ? updateSetting : undefined}
             onInputDefault={editable ? (id, key, value) => updateNode(id, (item) => {
               const inputDefaults = { ...item.inputDefaults };
               if (value === undefined) delete inputDefaults[key]; else inputDefaults[key] = value;
               return { ...item, inputDefaults };
             }) : undefined} />}</div>
         </section>
-        <section className="timeline" aria-label="运行事件">
-          <div className="section-heading"><h2>运行事件</h2><div className="timeline-tools">
+        <div className="flow-legend" aria-label="连线图例"><span><i className="legend-rail" />未抵达</span>
+          <span><i className="legend-flight" />传输中</span><span><i className="legend-solid" />已抵达</span></div>
+        <section className="timeline" aria-label="运行事件" data-expanded={timelineOpen}>
+          <div className="section-heading"><button className="timeline-toggle" aria-expanded={timelineOpen}
+            onClick={() => setTimelineOpen(!timelineOpen)}>运行事件{events.length ? ' · ' + events.length : ''}</button><div className="timeline-tools">
+            {reviewSeq !== undefined && <span>查看事件 #{reviewSeq}</span>}
             <span>{sourceEnabled ? streamState : '已断开'}{cursor.current ? ' · #' + cursor.current : ''}</span>
+            {reviewSeq !== undefined && <button onClick={() => setReviewSeq(undefined)}>返回实时</button>}
             <button disabled={!run || terminalSeen} onClick={() => setSourceEnabled(!sourceEnabled)}>{sourceEnabled ? '断开' : '连接'}</button>
           </div></div>
           {!events.length && <p className="muted">运行后将显示持久化事件。</p>}
           <ol aria-live="polite">
             {[...events].reverse().map((event) => <li key={event.seq}>
-              <span className="event-id">#{event.seq}</span><time>{eventTime(event.at)}</time>
-              <span>{textEvent(event)}</span><span className="event-origin">{event.source === 'simulated' ? '模拟' : event.source === 'deterministic' ? '程序' : '系统'}</span>
+              <button className="event-id" aria-label={'查看事件 ' + event.seq} aria-pressed={reviewSeq === event.seq}
+                onClick={() => setReviewSeq(event.seq)}>#{event.seq}</button><time>{eventTime(event.at)}</time>
+              <span data-event={event.type} data-event-state={event.type === 'edge.state' ? event.payload.state : undefined}>{textEvent(event)}</span>
+              <span className="event-origin">{event.source === 'simulated' ? '模拟' : event.source === 'deterministic' ? '程序' : '系统'}</span>
             </li>)}
           </ol>
         </section>
       </main>
-      <aside className="inspector">
+      <aside className="library-panel" aria-label="节点库">
+        <details open>
+          <summary>节点库</summary>
+          <input className="palette-search" aria-label="搜索节点" placeholder="搜索节点" value={paletteQuery} onChange={(event) => setPaletteQuery(event.target.value)} />
+          {categories.map(([key, name]) => {
+            const items = palette.filter((item) => key === 'saved' ? item.key.startsWith('component:') : item.tag === key);
+            return items.length ? <details className="palette-category" key={key} open>
+              <summary>{name}</summary><div className="palette">{items.map((item) => <button key={item.key} disabled={!editable} draggable={editable}
+                onDragStart={(event) => event.dataTransfer.setData('application/workbench-node', item.key)} onClick={() => addNode(item.key)}>
+                <span>{item.name}</span>{key === 'saved' && <small>{item.tag}</small>}
+              </button>)}</div>
+            </details> : null;
+          })}
+        </details>
+      </aside>
+      <aside className="inspector" aria-label="检查器" hidden={!inspectorOpen}>
         <div className="tabs">
           <button disabled={tab === 'json'} onClick={() => setTab('json')}>{top || (run && !building) ? '修订 JSON' : '图定义 JSON'}</button>
           <button disabled={tab === 'detail'} onClick={() => setTab('detail')}>检查器</button>
@@ -562,6 +802,18 @@ export function App() {
             <dl><dt>实现</dt><dd>{spec?.name ?? node.kind}{spec?.source === 'simulated' && ' · 模拟'}</dd>
               <dt>状态</dt><dd>{nodeActivity ? nodeStateLabel[nodeActivity.state] : '尚未运行'}</dd></dl>
             {editable && <label>节点名称<input value={node.label} onChange={(event) => updateNode(node.id, (item) => ({ ...item, label: event.target.value }))} /></label>}
+            {editable && <label>启动优先级<input type="number" min={-100} max={100} value={node.priority ?? 0}
+              onChange={(event) => updateNode(node.id, (item) => ({ ...item, priority: Math.max(-100, Math.min(100, Math.trunc(Number(event.target.value)))) }))} /></label>}
+            {nodeActivity?.attemptId && run && <details className="inspector-ports">
+              <summary>尝试记录</summary>
+              {run.attempts.filter((attempt) => attempt.activationId === run.attempts.find((entry) => entry.id === nodeActivity.attemptId)?.activationId)
+                .map((attempt) => <p key={attempt.id}>第 {attempt.number} 次 · <code>{attempt.state} · {attempt.id.slice(0, 8)}</code></p>)}
+            </details>}
+            {(editable || layout.notes?.[node.id]) && <div className="annotation-editor">
+              <label>实例备注<input aria-label="实例备注" maxLength={240} readOnly={!editable}
+                value={layout.notes?.[node.id] ?? ''} onChange={(event) => changeNote(node.id, event.target.value)} /></label>
+              {editable && layout.notes?.[node.id] && <button onClick={() => changeNote(node.id, '')}>删除备注</button>}
+            </div>}
             {node.kind === 'agent' && editable && <div className="stack">
               <label>Agent 实现<select disabled={busy} aria-label="Agent 实现" value={implementationKey(node.implementation)}
                 onChange={(event) => void switchImplementation(event.target.value)}>
@@ -598,30 +850,58 @@ export function App() {
                 value={refKey({ id: item.revision.componentId, revisionId: item.revision.revisionId })}>{item.definition.name}</option>)}</select>
             </label>}
             {canOpen(node) && <button onClick={() => openNode(node)}>打开内部子图</button>}
-            <h3>节点输出</h3>
-            {nodeActivity?.outputs ? <pre>{pretty(nodeActivity.outputs)}</pre> : <p className="muted">尚无输出</p>}
+            <details className="inspector-ports"><summary>端口合同</summary>
+              {spec?.inputs.map((port) => <p key={'in-' + port.id}>入 · {port.label} <code>{port.id} · {port.category}</code></p>)}
+              {spec?.outputs.map((port) => <p key={'out-' + port.id}>出 · {port.label} <code>{port.id} · {port.category}</code></p>)}
+            </details>
+            {editable && node.implementation.type === 'primitive' && node.implementation.operation === 'artifact-ref' &&
+              <button onClick={() => setLocal({ mode: 'data', bind: (ref) => updateSetting(node.id, 'reference', JSON.parse(JSON.stringify(ref)) as Json) })}>选择已登记数据</button>}
+            {node.implementation.type === 'primitive' && node.implementation.operation.startsWith('tool.') &&
+              <button onClick={() => {
+                const impl = node.implementation;
+                if (impl.type === 'primitive') setLocal({ mode: 'tools', ref: { id: impl.operation.slice(5), revisionId: impl.revisionId } });
+              }}>查看工具版本</button>}
+            {node.implementation.type === 'primitive' && node.implementation.operation.startsWith('tool.') && nodeActivity?.attemptId &&
+              <ProgramDetails key={nodeActivity.attemptId} attempt={nodeActivity.attemptId} state={nodeActivity.state} />}
+            {[...dataRefs(nodeActivity?.inputs), ...dataRefs(nodeActivity?.outputs), ...dataRefs(node.config)]
+              .filter((ref, index, all) => all.findIndex((item) => item.revisionId === ref.revisionId) === index).map((ref, index) =>
+              <p className="data-ref" key={index}><code>{refCaption(ref)}</code> · {ref.access}
+                {ref.locator.selector && <code>{pretty(ref.locator.selector)}</code>}
+                <button onClick={() => setLocal({ mode: 'data', revision: ref.revisionId })}>定位数据版本</button></p>)}
+            {nodeActivity?.outputs && <OutputDetails label="节点输出" value={nodeActivity.outputs} />}
+            {nodeActivity?.error && <p className="error" role="alert">{nodeActivity.error.message}</p>}
           </> : selectedWire ? <>
             <h2>连线详情</h2><dl>
               <dt>来源</dt><dd>{selectedWire.source.nodeId} / {selectedWire.source.portId}</dd>
               <dt>去向</dt><dd>{selectedWire.target.nodeId} / {selectedWire.target.portId}</dd>
               <dt>语义</dt><dd>{selectedWire.kind}</dd><dt>策略</dt><dd>{pretty(selectedWire.transfer)}</dd>
-              <dt>状态</dt><dd>{edgeStatuses[selectedWire.id] ?? 'WAITING'}</dd>
+              <dt>状态</dt><dd>{edgeStateLabel[edgeStatuses[selectedWire.id] ?? 'WAITING']}</dd>
             </dl>{edgeSource?.outputs && <pre>{pretty(edgeSource.outputs[selectedWire.source.portId])}</pre>}
+          </> : inputMapping || outputMapping ? <>
+            <h2>边界映射</h2><dl><dt>外部端口</dt><dd>{inputMapping?.portId ?? outputMapping?.portId}</dd>
+              <dt>内部端口</dt><dd>{inputMapping ? inputMapping.target.nodeId + ' / ' + inputMapping.target.portId :
+                outputMapping?.source.nodeId + ' / ' + outputMapping?.source.portId}</dd></dl>
           </> : building && component && !top ? <ComponentPanel entry={component} published={library.components} specs={bootstrap?.nodes ?? []}
             change={(entry) => { componentEdits.edit(entry); setRaw(undefined); }} describe={describe} report={setError} />
             : <>
               <h2>{building ? '组件详情' : '运行详情'}</h2>
-              {showRuntime && <><p className="muted">真实模型调用 {run?.modelCalls} 次</p><h3>流程结果</h3>
-                {result ? <pre>{pretty(result)}</pre> : <p className="muted">尚无输出</p>}</>}
+              {showRuntime && <><p className="muted">真实模型调用 {run?.modelCalls} 次</p>
+                {result && <OutputDetails label={top ? '组件输出' : '流程结果'} value={result} />}</>}
               {building && top && <p className="muted">{top.entry.revision.semantic.description}</p>}
             </>}
           <details className="runtime-info"><summary>执行能力</summary>
             {bootstrap?.capabilities.map((item) => <p key={item.id} className="muted">{item.detail}</p>)}
           </details>
+          <details className="runtime-info"><summary>图标许可</summary><p>Pixelarticons · Gerrit Halfmann</p><pre>{pixelarticonsLicense}</pre></details>
         </div>}
-        {notice && <p role="status" className="notice">{notice}</p>}
-        {error && <p role="alert" className="error">{error}</p>}
       </aside>
     </div>
+    {local && <LocalPanel view={local} editable={editable} close={() => setLocal(undefined)}
+      add={addNode} refresh={async () => { await refreshTools(); }} />}
+    {(error || notice) && <div className="feedback">
+      {notice && <p role="status" className="notice">{notice}</p>}
+      {error && <p role="alert" className="error">{error}</p>}
+      <button aria-label="关闭提示" onClick={() => { setNotice(''); setError(''); }}>×</button>
+    </div>}
   </div>;
 }

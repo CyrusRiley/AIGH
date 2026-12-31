@@ -110,6 +110,9 @@ export function validateComponent(root: Ref, components: ComponentRegistry, regi
         id: definition.componentId, label: definition.name, kind: definition.kind, config: {},
         implementation: implementation.type === 'reference' ? { type: 'component', ref: implementation.ref } : implementation,
       }, '/implementation');
+      if (implementation.type === 'primitive' && underlying.configFields.some((field) => field.compileTime)) {
+        fail('COMPONENT_CONTRACT', '/implementation', '请在子图内固定带编译期设置的基础节点');
+      }
       if (!interchangeable(revision, underlying)) fail('COMPONENT_CONTRACT', '/implementation', '外部契约与实现不兼容');
     }
     checked.add(key);
@@ -159,7 +162,7 @@ function validateBoundary(revision: ComponentRevision, graph: import('../../cont
     for (const target of targets) {
       const internal = inner.get(target.nodeId)?.configFields.find(({ id }) => id === target.fieldId);
       const key = endpointKey(target.nodeId, target.fieldId);
-      if (!field || !internal || !accepts(field.schema, internal.schema) || providedConfig.has(key) ||
+      if (!field || !internal || internal.compileTime || !accepts(field.schema, internal.schema) || providedConfig.has(key) ||
           (internal.required && internal.default === undefined && !field.required && field.default === undefined &&
             !Object.hasOwn(graph.nodes.find(({ id }) => id === target.nodeId)?.config ?? {}, target.fieldId))) {
         fail('PARAM_BINDING', '/exposedParamBindings/' + fieldId, '公开参数与内部参数不兼容、缺失或重复');

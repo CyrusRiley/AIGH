@@ -1,4 +1,6 @@
 
+import type { ActivationWait, ScheduleSettings } from './schedule.ts';
+
 export const VERSION = 1;
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type Values = Record<string, Json>;
@@ -19,7 +21,7 @@ export type Port = {
   id: string; label: string; category: Category; schema: ValueSchema; semanticId?: string;
   required?: boolean; default?: Json; merge?: 'single' | 'list'; configFieldId?: string;
 };
-export type ConfigField = { id: string; schema: ValueSchema; default?: Json; required?: boolean };
+export type ConfigField = { id: string; schema: ValueSchema; default?: Json; required?: boolean; compileTime?: boolean };
 export type Contract = {
   semantic: { id: string; description: string };
   inputs: Port[]; outputs: Port[]; configFields: ConfigField[];
@@ -31,7 +33,7 @@ export type Implementation = Primitive | { type: 'component'; ref: Ref };
 export type NodeInstance = {
   id: string; label: string; kind: Kind; implementation: Implementation;
   config: Values; identityTemplate?: Ref;
-  disabled?: boolean; container?: { body: Ref }; inputDefaults?: Values;
+  disabled?: boolean; container?: { body: Ref }; inputDefaults?: Values; priority?: number;
 };
 export type Endpoint = { nodeId: string; portId: string };
 export type Edge = {
@@ -47,6 +49,7 @@ export type WorkflowRevision = Graph & {
 export type Layout = {
   positions: Record<string, { x: number; y: number }>;
   groups?: Array<{ id: string; label: string; nodeIds: string[] }>;
+  notes?: Record<string, string>;
 };
 export type ComponentDefinition = { schemaVersion: 1; componentId: string; name: string; kind: Kind };
 export type ExposedParamBinding = {
@@ -97,9 +100,14 @@ export type Usage = {
 export type Capability = { id: string; availability: 'available' | 'simulated' | 'unavailable'; detail: string };
 export type Issue = { code: string; path: string; message: string };
 export type ErrorResponse = { schemaVersion: 1; error: Issue & { issues?: Issue[] } };
-export type RunState = 'CREATED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'NEEDS_RECONCILIATION';
-export type ActivationState = 'WAITING' | 'READY' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'SKIPPED' | 'UNKNOWN';
-export type EdgeState = 'WAITING' | 'AVAILABLE' | 'DELIVERED' | 'BLOCKED';
+export type RunState = 'CREATED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'NEEDS_RECONCILIATION'
+  | 'PAUSE_REQUESTED' | 'PAUSED_MANUAL' | 'PAUSED_QUOTA' | 'WAITING_HUMAN' | 'WAITING_BREAKPOINT';
+export type ActivationState = 'WAITING' | 'READY' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'SKIPPED' | 'UNKNOWN'
+  | 'PAUSED' | 'WAITING_HUMAN' | 'WAITING_BREAKPOINT' | 'WAITING_QUOTA';
+export type EdgeState = 'WAITING' | 'AVAILABLE' | 'TRANSFERRING' | 'DELIVERED' | 'SKIPPED' | 'BLOCKED';
+export const edgeStateLabel: Record<EdgeState, string> = {
+  WAITING: '未抵达', AVAILABLE: '输出可用', TRANSFERRING: '传输中', DELIVERED: '已抵达', SKIPPED: '未传输', BLOCKED: '已阻塞',
+};
 export type Activation = {
   schemaVersion: 1; id: string; runId: string; nodeId: string; instancePath: string[];
   parentInstancePath: string[]; parentActivationId?: string; iteration: number;
@@ -110,6 +118,7 @@ export type Attempt = {
   state: 'RUNNING' | 'COMPLETED' | 'FAILED' | 'UNKNOWN' | 'INTERRUPTED';
   parentAttemptId?: string; inputs: Values; config: Values; outputs?: Values; usage?: Usage;
   startedAt: string; endedAt?: string; error?: Issue;
+  phase?: 'prepared' | 'submitted' | 'orchestrating'; executor?: Primitive; requestId?: string;
 };
 export type RunSummary = {
   id: string; projectId: string; workflowId: string; revisionId: string; name: string;
@@ -118,6 +127,7 @@ export type RunSummary = {
 export type RunDetail = RunSummary & {
   workflow: WorkflowRevision; layout: Layout; activations: Activation[]; attempts: Attempt[];
   result?: Record<string, Values>;
+  schedule?: ScheduleSettings; waits?: ActivationWait[]; resources?: Array<{ key: string; attemptId: string }>;
 };
 type EventBase = {
   schemaVersion: 1; seq: number; runId: string; at: string; source: Source;
@@ -127,7 +137,7 @@ export type EventData =
   | { type: 'run.state'; payload: { state: RunState; result?: Record<string, Values>; error?: Issue } }
   | { type: 'activation.state'; payload: { nodeId: string; state: ActivationState; outputs?: Values; usage?: Usage; error?: Issue; elapsedMs?: number; inputs?: Values; config?: Values } }
   | { type: 'edge.state'; payload: { edgeId: string; state: EdgeState } }
-  | { type: 'executor.progress'; payload: { message: string } };
+  | { type: 'executor.progress'; payload: { message: string; completed?: number; total?: number } };
 export type RunEvent = EventBase & EventData;
 export type EventDraft = Omit<EventBase, 'seq' | 'schemaVersion'> & EventData;
 export type NodeSpec = Contract & { kind: Kind; implementation: Primitive; name: string; source: Source };

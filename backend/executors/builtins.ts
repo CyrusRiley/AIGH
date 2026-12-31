@@ -1,6 +1,8 @@
 
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Capability, Contract, Json, Kind, NodeSpec, Port, Source, Values } from '../../contracts/model.ts';
+import { fieldMappings, fieldMappingsSchema, literalPointer, pointerValue, validPointer } from '../../contracts/structured.ts';
+import { canonical } from '../graph/compile.ts';
 import { fail } from '../errors.ts';
 import type { ExecutionContext, ExecutionProvider, Executor, ExecutionResult } from './protocol.ts';
 
@@ -15,12 +17,15 @@ const when: Port = { id: 'when', label: '执行条件', category: 'control', sch
 const go: Port = { id: 'go', label: '继续', category: 'control', schema: bool };
 const items: Port = { id: 'items', label: '记录列表', category: 'list', schema: list };
 const numeric: Port = { id: 'value', label: '数值', category: 'scalar', schema: number };
+const textValue: Port = { id: 'text', label: '文本', category: 'scalar', schema: { type: 'string' } };
+const artifact: Port = { id: 'ref', label: '数据引用', category: 'artifact', schema: record };
 const agentFields = [
   { id: 'label', schema: text, default: '模拟 Agent' },
   { id: 'model', schema: text, default: '模拟模型' },
   { id: 'effort', schema: text, default: 'medium' },
   { id: 'prompt', schema: prompt, default: '' },
 ];
+const operators = ['eq', 'neq', 'exists', 'gt', 'gte', 'lt', 'lte'];
 
 function makeSpec(operation: string, name: string, kind: Kind, source: Source, shape: Partial<Contract>): NodeSpec {
   return {
@@ -32,22 +37,37 @@ function makeSpec(operation: string, name: string, kind: Kind, source: Source, s
 
 export const builtinSpecs = [
   makeSpec('input', 'JSON 输入', 'data', 'deterministic', {
-    outputs: [value], configFields: [{ id: 'value', schema: record, required: true }],
+    outputs: [{ ...value, label: '输入值' }], configFields: [{ id: 'value', schema: record, required: true }],
+  }),
+  makeSpec('text', '文本输入', 'data', 'deterministic', {
+    outputs: [textValue], configFields: [{ id: 'value', schema: prompt, default: '' }],
+  }),
+  makeSpec('artifact-ref', '数据引用', 'data', 'deterministic', {
+    outputs: [artifact],
+    configFields: [{ id: 'reference', schema: record, required: true }],
+  }),
+  makeSpec('artifact-output', '成果引用', 'data', 'deterministic', {
+    inputs: [{ ...artifact, required: true }], outputs: [artifact],
+  }),
+  makeSpec('decode-structure', '结构解读', 'data', 'deterministic', {
+    inputs: [{ ...value, label: '对象', semanticId: undefined }, { ...items, schema: { type: 'array' } }, { ...textValue, label: 'JSON 文本' }, when],
+    configFields: [{ id: 'fields', schema: fieldMappingsSchema, compileTime: true,
+      default: [{ id: 'value', label: '数值', pointer: '/value', kind: 'number' }] }],
   }),
   makeSpec('transform', '字段计数', 'program', 'deterministic', {
-    inputs: [{ ...value, required: true }, when], outputs: [value],
+    inputs: [{ ...value, label: '源记录', required: true }, when], outputs: [{ ...value, label: '统计结果' }],
   }),
   makeSpec('mock-agent', 'Agent', 'agent', 'simulated', {
     inputs: [
-      { ...value, required: true }, when,
+      { ...value, label: '任务资料', required: true }, when,
       ...agentFields.map(({ id, schema }, index): Port => ({ id, label: ['标签', '模型', '推理强度', '提示词'][index],
         category: 'configuration', schema, configFieldId: id })),
     ],
-    outputs: [value],
+    outputs: [{ ...value, label: '结果' }],
     configFields: agentFields,
   }),
   makeSpec('output', '运行结果', 'data', 'deterministic', {
-    inputs: [{ ...value, required: true }], outputs: [value],
+    inputs: [{ ...value, label: '待预览', required: true }], outputs: [{ ...value, label: '已接收' }],
   }),
   makeSpec('text-config', '文本配置', 'config', 'deterministic', {
     outputs: [{ id: 'value', label: '短文本', category: 'configuration', schema: text }],
@@ -61,13 +81,14 @@ export const builtinSpecs = [
     outputs: [items], configFields: [{ id: 'items', schema: list, default: [] }],
   }),
   makeSpec('select-field', '字段选择', 'data', 'deterministic', {
-    inputs: [{ ...value, required: true }, when], outputs: [value], configFields: [{ id: 'field', schema: text, default: 'sample' }],
+    inputs: [{ ...value, label: '记录', required: true }, when], outputs: [{ ...value, label: '所选字段' }], configFields: [{ id: 'field', schema: text, default: 'sample' }],
   }),
   makeSpec('map-fields', '字段映射', 'data', 'deterministic', {
-    inputs: [{ ...value, required: true }, when], outputs: [value], configFields: [{ id: 'fields', schema: record, default: {} }],
+    inputs: [{ ...value, label: '源记录', required: true }, when], outputs: [{ ...value, label: '映射结果' }], configFields: [{ id: 'fields', schema: record, default: {} }],
   }),
   makeSpec('merge-records', '记录合并', 'data', 'deterministic', {
-    inputs: [{ ...value, required: true }, { ...value, id: 'right', label: '右侧记录', required: true }, when], outputs: [value],
+    inputs: [{ ...value, label: '左侧记录', required: true }, { ...value, id: 'right', label: '右侧记录', required: true }, when],
+    outputs: [{ ...value, label: '合并结果' }],
   }),
   makeSpec('number', '数值常量', 'data', 'deterministic', {
     outputs: [numeric], configFields: [{ id: 'value', schema: number, default: 0 }],
@@ -78,7 +99,11 @@ export const builtinSpecs = [
   makeSpec('branch', 'Branch 分支', 'control', 'deterministic', {
     inputs: [value, when], outputs: [{ ...go, id: 'yes', label: '条件成立' }, { ...go, id: 'no', label: '条件不成立' }],
     configFields: [{ id: 'condition', schema: bool, default: true }, { id: 'field', schema: text, default: '' },
-      { id: 'operator', schema: { type: 'string', enum: ['eq', 'exists', 'gt'] }, default: 'eq' },
+      { id: 'pointer', schema: { type: 'string', maxLength: 300 }, default: '' },
+      { id: 'operator', schema: { type: 'string', enum: operators }, default: 'eq' },
+      { id: 'all', schema: { type: 'array', maxItems: 12, items: { type: 'object', required: ['pointer', 'operator'],
+        properties: { pointer: { type: 'string', maxLength: 300 }, operator: { type: 'string', enum: operators }, compare: {} },
+        additionalProperties: false } }, default: [] },
       { id: 'compare', schema: {}, default: null }],
   }),
   makeSpec('fork', 'Fork 分发', 'control', 'deterministic', {
@@ -89,6 +114,9 @@ export const builtinSpecs = [
   }),
   makeSpec('human-gate', 'Human Gate 模拟审批', 'control', 'simulated', {
     inputs: [when], outputs: [go], configFields: [{ id: 'approved', schema: bool, default: false }],
+  }),
+  makeSpec('human-approval', 'Human Gate 人工审批', 'control', 'system', {
+    inputs: [{ ...value, label: '审批材料' }, when], outputs: [go, { ...value, id: 'review', label: '审批记录' }],
   }),
   makeSpec('loop', 'Loop 有限循环', 'control', 'deterministic', {
     inputs: [{ ...value, required: true }, when], outputs: [value],
@@ -130,12 +158,45 @@ function mockResult({ inputs, config }: ExecutionContext): Values {
 }
 
 function fieldValue(value: Json, key: string): Json | undefined {
-  if (!value || typeof value !== 'object' || Array.isArray(value) || !Object.hasOwn(value, key)) return undefined;
-  return value[key];
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  return pointerValue(value, literalPointer(key));
+}
+
+function compareAt(value: Json, pointer: string, operator: string, comparison?: Json) {
+  if (!validPointer(pointer)) fail('BRANCH_POINTER', '/config/pointer', '分支条件需要有效的 JSON Pointer');
+  const item = pointerValue(value, pointer);
+  if (operator === 'exists') return item !== undefined;
+  if (operator === 'eq' || operator === 'neq') {
+    return item !== undefined && ((canonical(item) === canonical(comparison)) === (operator === 'eq'));
+  }
+  if (typeof item !== 'number' || typeof comparison !== 'number') return false;
+  if (operator === 'gt') return item > comparison;
+  if (operator === 'gte') return item >= comparison;
+  if (operator === 'lt') return item < comparison;
+  return item <= comparison;
 }
 
 const executors = new Map<string, Executor>([
   ['input', builtin('deterministic', ({ config }) => ({ value: config.value }))],
+  ['text', builtin('deterministic', ({ config }) => ({ text: config.value }))],
+  ['artifact-ref', builtin('deterministic', ({ config }) => ({ ref: config.reference }))],
+  ['artifact-output', builtin('deterministic', ({ inputs }) => ({ ref: inputs.ref }))],
+  ['decode-structure', builtin('deterministic', ({ config, inputs }) => {
+    const supplied = ['value', 'items', 'text'].filter((key) => Object.hasOwn(inputs, key));
+    if (supplied.length !== 1) fail('DECODE_INPUT', '/inputs', '请选择一个对象、列表或 JSON 文本输入');
+    let data: Json = inputs[supplied[0]];
+    if (supplied[0] === 'text') {
+      try { data = JSON.parse(String(inputs.text)) as Json; }
+      catch { fail('DECODE_JSON', '/inputs/text', '输入文本不是有效 JSON'); }
+    }
+    const fields = fieldMappings(config.fields);
+    if (!fields) fail('FIELD_MAPPING', '/config/fields', '检查字段 ID、类型和 JSON Pointer');
+    return Object.fromEntries(fields.map(({ id, pointer }) => {
+      const result = pointerValue(data, pointer);
+      if (result === undefined) fail('FIELD_MISSING', '/outputs/' + id, '输入缺少映射字段 ' + pointer);
+      return [id, result];
+    }));
+  })],
   ['transform', builtin('deterministic', ({ inputs }) => ({
     value: { input: inputs.value, fieldCount: Object.keys(inputs.value as Values).length },
   }))],
@@ -161,9 +222,10 @@ const executors = new Map<string, Executor>([
   ['merge-records', builtin('deterministic', ({ inputs }) => ({ value: { ...inputs.value as Values, ...inputs.right as Values } }))],
   ['add', builtin('deterministic', ({ inputs }) => ({ value: Number(inputs.value) + Number(inputs.right) }))],
   ['branch', builtin('deterministic', ({ inputs, config }) => {
-    const item = fieldValue(inputs.value, String(config.field));
-    const choose = !config.field ? config.condition : config.operator === 'exists' ? item !== undefined : config.operator === 'gt'
-      ? typeof item === 'number' && typeof config.compare === 'number' && item > config.compare : item === config.compare;
+    const tests = config.all as Values[];
+    const choose = tests.length ? tests.every(({ pointer, operator, compare }) => compareAt(inputs.value, String(pointer), String(operator), compare))
+      : config.pointer || config.field ? compareAt(inputs.value, String(config.pointer || literalPointer(String(config.field))),
+        String(config.operator), config.compare) : config.condition;
     return { [choose ? 'yes' : 'no']: true };
   })],
   ['fork', builtin('deterministic', () => ({ left: true, right: true }))],
@@ -176,7 +238,7 @@ const capabilities: Capability[] = [
   { id: 'mock-agent', availability: 'simulated', detail: '模拟 Agent · 真实模型调用 0 次' },
   { id: 'codex', availability: 'unavailable', detail: '真实 Codex 执行未接入' },
   { id: 'composite', availability: 'available', detail: '固定版本复合组件与层次运行' },
-  { id: 'control-preview', availability: 'simulated', detail: '控制节点按串行预览运行；持久暂停待第 4 阶段' },
+  { id: 'control-preview', availability: 'available', detail: '分支、汇合、有限循环、批量与审批控制' },
 ];
 
 export const builtinProvider: ExecutionProvider = {

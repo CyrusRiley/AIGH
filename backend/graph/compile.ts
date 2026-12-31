@@ -3,6 +3,7 @@ import { Graph as DirectedGraph, alg } from '@dagrejs/graphlib';
 import type { Edge, Graph, Json, NodeInstance, Port, ValueSchema, Values } from '../../contracts/model.ts';
 import { compileValue, validators } from '../../contracts/schemas.ts';
 import { ensure, fail } from '../errors.ts';
+import { validPointer } from '../../contracts/structured.ts';
 import type { Registry, ResolvedNode } from './registry.ts';
 
 export type CompiledNode = { instance: NodeInstance; spec: ResolvedNode; inbound: Edge[]; outbound: Edge[] };
@@ -84,16 +85,23 @@ export function compileGraph(graph: Graph, registry: Registry, options: Boundary
     const from = source.spec.outputs.find(({ id }) => id === edge.source.portId);
     const to = target.spec.inputs.find(({ id }) => id === edge.target.portId);
     if (!from || !to) fail('PORT_NOT_FOUND', path, '连线必须从已登记的输出端口指向输入端口');
-    if (portKind(from) !== edge.kind || portKind(to) !== edge.kind || !compatible(from, to)) {
+    const selection = edge.transfer.mode === 'select';
+    const delta = edge.transfer.mode === 'delta';
+    const fits = selection ? from.category === 'record' && to.category === 'record' && to.merge !== 'list'
+      : delta ? from.category === 'artifact' && to.category === 'record' && to.merge !== 'list' : compatible(from, to);
+    if (portKind(from) !== edge.kind || portKind(to) !== edge.kind || !fits) {
       fail('INCOMPATIBLE_PORTS', path, '端口类别、语义或 Schema 不兼容');
     }
     if ((from.category === 'artifact') !== (edge.transfer.mode === 'reference') &&
       (edge.transfer.mode === 'reference' || edge.transfer.mode === 'value')) {
       fail('TRANSFER_MODE', path, '数据资产端口必须使用引用传递');
     }
-    if (options.executable && (edge.transfer.mode !== 'value' &&
-        !(edge.transfer.mode === 'reference' && edge.transfer.version === 'pinned'))) {
-      fail('CAPABILITY_UNAVAILABLE', path, '当前执行支持值传递和固定版本引用；需要字段映射时插入映射节点');
+    if (edge.transfer.mode === 'select' && (!Object.keys(edge.transfer.fields).length ||
+      !Object.values(edge.transfer.fields).every(validPointer))) {
+      fail('TRANSFER_SELECT', path, '选择映射需要至少一个字段和有效 JSON Pointer');
+    }
+    if (options.executable && edge.transfer.mode === 'reference' && edge.transfer.version !== 'pinned') {
+      fail('CAPABILITY_UNAVAILABLE', path, '工作流必须显式使用固定数据版本');
     }
     const pair = endpointKey(edge.source.nodeId, edge.source.portId) + '>' + endpointKey(edge.target.nodeId, edge.target.portId);
     if (pairs.has(pair)) fail('DUPLICATE_LINK', path, '端口之间已有同一连线');
@@ -126,10 +134,8 @@ export function compileGraph(graph: Graph, registry: Registry, options: Boundary
   return { nodes, order: alg.topsort(topology) };
 }
 
-export function resolveInputs(node: CompiledNode, upstream: Map<string, Values>, supplied: Values = {}, exposed: Values = {}): { inputs: Values; config: Values; delivered: Edge[]; blocked: Edge[]; skipped: boolean } {
+export function resolveInputs(node: CompiledNode, received: Map<string, Json>, supplied: Values = {}, exposed: Values = {}): { inputs: Values; config: Values; skipped: boolean } {
   const inputs: Values = {};
-  const delivered: Edge[] = [];
-  const blocked: Edge[] = [];
   let skipped = false;
   const config = Object.fromEntries([
     ...node.spec.configFields.filter((field) => field.default !== undefined).map((field) => [field.id, field.default as Json]),
@@ -139,15 +145,8 @@ export function resolveInputs(node: CompiledNode, upstream: Map<string, Values>,
   ]);
   for (const port of node.spec.inputs) {
     const links = node.inbound.filter((edge) => edge.target.portId === port.id);
-    const selected = links.flatMap((edge) => {
-      const output = upstream.get(edge.source.nodeId);
-      if (!output || !Object.hasOwn(output, edge.source.portId)) {
-        blocked.push(edge);
-        return [];
-      }
-      delivered.push(edge);
-      return [output[edge.source.portId]];
-    });
+    const delivered = links.flatMap<Json>((edge) => received.has(edge.id) ? [received.get(edge.id) as Json] : []);
+    const selected = port.category === 'control' && port.merge === 'list' ? delivered.filter((item) => item === true) : delivered;
     const externallySupplied = Object.hasOwn(supplied, port.id);
     if (externallySupplied) selected.unshift(supplied[port.id]);
     const local = Object.hasOwn(node.instance.inputDefaults ?? {}, port.id) ? node.instance.inputDefaults?.[port.id] : port.default;
@@ -162,5 +161,5 @@ export function resolveInputs(node: CompiledNode, upstream: Map<string, Values>,
     if (Object.hasOwn(config, field.id)) validateValue(field.schema, config[field.id], '/config/' + field.id);
     else if (field.required && !skipped) fail('REQUIRED_CONFIG', '/config/' + field.id, '缺少必需参数');
   }
-  return { inputs, config, delivered, blocked, skipped };
+  return { inputs, config, skipped };
 }

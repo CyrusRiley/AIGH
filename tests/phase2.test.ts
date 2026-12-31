@@ -5,14 +5,14 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type {
-  ComponentEntry, Contract, Edge, IdentityTemplate, NodeInstance, Ref, RunDetail, RunEvent, WorkflowRevision,
+  ComponentEntry, Contract, Edge, EdgeState, IdentityTemplate, Layout, NodeInstance, Ref, RunDetail, RunEvent, WorkflowRevision,
 } from '../contracts/model.ts';
 import { validators } from '../contracts/schemas.ts';
 import { builtinProvider, builtinSpecs } from '../backend/executors/builtins.ts';
 import { createApp } from '../backend/server.ts';
 import { Ledger } from '../backend/ledger/ledger.ts';
 import { root } from '../backend/settings.ts';
-import { agentExample } from '../frontend/editor.ts';
+import { agentExample, mergeExample } from '../frontend/editor.ts';
 import { starter, starterLayout } from '../node_templates/starter.ts';
 
 const scratch = join(root, '.local');
@@ -51,7 +51,7 @@ test('phase two migration preserves a stage-one run and adds the immutable libra
     } finally { old.close(); }
     const updated = new Ledger(file);
     try {
-      assert.equal(updated.db.prepare('PRAGMA user_version').get()?.user_version, 2);
+      assert.equal(updated.db.prepare('PRAGMA user_version').get()?.user_version, 4);
       assert.equal(updated.db.prepare('SELECT COUNT(*) AS n FROM component_revisions').get()?.n, 0);
       assert.deepEqual(updated.get('old-run').result, { output: { value: { retained: true } } });
     } finally { updated.close(); }
@@ -88,15 +88,15 @@ test('component revisions, recursive attempts, configuration fan-out, identity i
     assert.equal(response.status, 201, JSON.stringify(json));
     return json as ComponentEntry;
   }
-  async function run(workflow: WorkflowRevision, targets?: string[]) {
-    const response = await request('runs', { workflow, layout: starterLayout, targets });
+  async function run(workflow: WorkflowRevision, targets?: string[], layout: Layout = starterLayout, terminal = 'COMPLETED') {
+    const response = await request('runs', { workflow, layout, targets });
     const json = await response.json();
     assert.equal(response.status, 202, JSON.stringify(json));
     const feed = await (await request('runs/' + json.id + '/events')).text();
     const events = feed.split('\n').filter((line) => line.startsWith('data: ')).map((line) => JSON.parse(line.slice(6)) as RunEvent);
     assert.ok(events.every((event) => validators.runEvent(event)), JSON.stringify(validators.runEvent.errors));
     const detail = await (await request('runs/' + json.id)).json() as RunDetail;
-    assert.equal(detail.state, 'COMPLETED', feed);
+    assert.equal(detail.state, terminal, feed);
     assert.equal(detail.modelCalls, 0);
     return { detail, events };
   }
@@ -202,6 +202,52 @@ test('component revisions, recursive attempts, configuration fan-out, identity i
     assert.equal((controls.detail.result?.map.items as unknown[]).length, 2);
     assert.ok(controls.detail.activations.some((a) => a.instancePath.join('/') === 'wrapper/loop/iteration-2/body/step' && a.iteration === 2));
     assert.ok(controls.detail.activations.every((a) => validators.activation(a)));
+    assert.ok(controls.events.some((event) => event.type === 'executor.progress' && event.instancePath?.join('/') === 'wrapper/loop' &&
+      event.payload.completed === 2 && event.payload.total === 2));
+    assert.ok(controls.events.some((event) => event.type === 'edge.state' && event.payload.edgeId === 'branch-fork' && event.payload.state === 'SKIPPED'));
+
+    const example = mergeExample(builtinSpecs, starter);
+    const inspected = await run(example.workflow, undefined, example.layout);
+    assert.deepEqual(inspected.detail.layout.notes, example.layout.notes);
+    assert.deepEqual(inspected.detail.workflow.nodes, example.workflow.nodes);
+    assert.equal(inspected.detail.result?.preview.value && (inspected.detail.result.preview.value as { label: string }).label, '样本复核');
+    const mergeEdges = new Set(example.workflow.edges.filter(({ target }) => target.nodeId === 'merge').map(({ id }) => id));
+    const read = new Map<string, EdgeState>();
+    let mixed = false;
+    for (const event of inspected.events) {
+      if (event.type === 'activation.state' && event.payload.nodeId === 'merge' && event.payload.state === 'RUNNING') {
+        assert.ok([...mergeEdges].every((edge) => read.get(edge) === 'DELIVERED'));
+      }
+      if (event.type !== 'edge.state' || !mergeEdges.has(event.payload.edgeId)) continue;
+      const { edgeId, state } = event.payload;
+      if (state === 'DELIVERED') assert.equal(read.get(edgeId), 'TRANSFERRING');
+      read.set(edgeId, state);
+      if (state === 'TRANSFERRING' && [...read.values()].includes('DELIVERED') && read.size < mergeEdges.size) mixed = true;
+    }
+    assert.equal(mixed, true);
+    const decodeGraph: WorkflowRevision = {
+      ...starter, nodes: [native('text', 'text', { value: '{"a/b":[{"~k":null}],"quantity":3}' }),
+        native('decode', 'decode-structure', { fields: [
+          { id: 'nil', label: '显式 null', pointer: '/a~1b/0/~0k', kind: 'null' },
+          { id: 'quantity', label: '数量', pointer: '/quantity', kind: 'number' },
+        ] }), native('number', 'number', { value: 2 }), native('sum', 'add')],
+      edges: [link('text-decode', 'text', 'text', 'decode', 'text'), link('decode-sum', 'decode', 'quantity', 'sum', 'value'),
+        link('number-sum', 'number', 'value', 'sum', 'right')],
+    };
+    const decoded = await run(decodeGraph);
+    assert.equal(decoded.detail.result?.sum.value, 5);
+    const decodeActivation = decoded.detail.activations.find(({ nodeId }) => nodeId === 'decode');
+    assert.deepEqual(decoded.detail.attempts.find(({ activationId }) => activationId === decodeActivation?.id)?.outputs, { nil: null, quantity: 3 });
+    const badMapping = structuredClone(decodeGraph);
+    badMapping.nodes[1].config.fields = [{ id: 'quantity', label: '数量', pointer: '/a~7b', kind: 'number' }];
+    assert.equal((await (await request('compile', { workflow: badMapping })).json()).error.code, 'FIELD_MAPPING');
+    for (const [value, code] of [['broken', 'DECODE_JSON'], ['{"a/b":[{"~k":null}]}', 'FIELD_MISSING'],
+      ['{"a/b":[{"~k":null}],"quantity":"3"}', 'VALUE_TYPE']]) {
+      const bad = structuredClone(decodeGraph);
+      bad.nodes[0].config.value = value;
+      const failed = await run(bad, undefined, starterLayout, 'FAILED');
+      assert.ok(failed.detail.attempts.some(({ error }) => error?.code === code));
+    }
   } finally {
     await app.close();
     if (dirname(realpathSync(folder)) !== realpathSync(scratch)) throw new Error('测试目录越界');

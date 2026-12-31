@@ -1,12 +1,13 @@
 
 import { useState } from 'react';
 import type {
-  ComponentEntry, ComponentRevision, Contract, Edge, Graph, Implementation, Layout, Library, NodeInstance, NodeSpec, Port, Ref,
+  ComponentEntry, ComponentRevision, Contract, Edge, Graph, Implementation, Layout, Library, NodeInstance, NodeSpec, Port, Ref, Values,
 } from '../contracts/model.ts';
+import { fieldMappings, mappedPort } from '../contracts/structured.ts';
 
 export const uid = () => crypto.randomUUID();
 export type Document = { workflow: import('../contracts/model.ts').WorkflowRevision; layout: Layout };
-export type ScreenSpec = Contract & { name: string; source: import('../contracts/model.ts').Source };
+export type ScreenSpec = Contract & { name: string; source: import('../contracts/model.ts').Source; templateDefaults?: Values };
 export const refKey = (ref: Ref) => ref.id + '@' + ref.revisionId;
 export const implementationKey = (impl: Implementation) =>
   impl.type === 'primitive' ? 'node:' + impl.operation + '@' + impl.revisionId : 'component:' + refKey(impl.ref);
@@ -15,9 +16,18 @@ export const edgeKind = (port: Port) => port.category === 'configuration' ? 'con
 
 export function visibleSpec(node: NodeInstance, specs: NodeSpec[], library: Library): ScreenSpec | undefined {
   const impl = node.implementation;
-  if (impl.type === 'primitive') return specs.find((spec) => implementationKey(spec.implementation) === implementationKey(impl));
-  const item = library.components.find(({ revision }) => revision.componentId === impl.ref.id && revision.revisionId === impl.ref.revisionId);
-  return item ? { ...item.revision, source: item.definition.kind === 'agent' ? 'simulated' : 'system', name: item.definition.name } : undefined;
+  const native = impl.type === 'primitive' ? specs.find((spec) => implementationKey(spec.implementation) === implementationKey(impl)) : undefined;
+  const published = impl.type === 'component' ? library.components.find(({ revision }) =>
+    revision.componentId === impl.ref.id && revision.revisionId === impl.ref.revisionId) : undefined;
+  const spec = native ?? (published ? { ...published.revision, source: published.definition.kind === 'agent' ? 'simulated' as const : 'system' as const,
+    name: published.definition.name } : undefined);
+  if (!spec) return;
+  const identity = library.identities.find((item) => item.templateId === node.identityTemplate?.id && item.revisionId === node.identityTemplate.revisionId);
+  if (impl.type === 'primitive' && impl.operation === 'decode-structure') {
+    const fields = fieldMappings(node.config.fields ?? spec.configFields[0].default);
+    return { ...spec, outputs: fields?.map(mappedPort) ?? [] };
+  }
+  return { ...spec, templateDefaults: identity?.defaults };
 }
 
 export function useEdits<T>(initial: T) {
@@ -54,6 +64,39 @@ export function makeNode(spec: NodeSpec): NodeInstance {
       .map((field) => [field.id, field.default ?? (field.schema.type === 'object' ? {} : '')])),
   };
 }
+
+export function mergeExample(specs: NodeSpec[], workflow: Document['workflow']): Document {
+  const get = (operation: string) => specs.find((spec) => spec.implementation.operation === operation)!;
+  const node = (id: string, operation: string, config: Values) => ({ ...makeNode(get(operation)), id, config });
+  const nodes = [
+    node('sample', 'input', { value: { sample: 'A-01', count: 3 } }),
+    node('review', 'mock-agent', { label: '样本复核' }),
+    node('gate', 'human-gate', { approved: true }),
+    node('merge', 'merge-records', {}),
+    node('decode', 'decode-structure', { fields: [
+      { id: 'count', label: '样本数', pointer: '/count', kind: 'number' },
+      { id: 'review', label: '复核来源', pointer: '/simulation', kind: 'record' },
+    ] }),
+    node('preview', 'output', {}),
+  ];
+  const port = (operation: string, id: string) => get(operation).outputs.find((item) => item.id === id)!;
+  const wire = (id: string, from: string, to: string, target: string, out: Port): Edge => ({
+    ...addEdge({ nodeId: from, portId: out.id }, { nodeId: to, portId: target }, out), id,
+  });
+  const edges = [
+    wire('sample-review', 'sample', 'review', 'value', port('input', 'value')),
+    wire('sample-merge', 'sample', 'merge', 'value', port('input', 'value')),
+    wire('review-merge', 'review', 'merge', 'right', port('mock-agent', 'value')),
+    wire('gate-merge', 'gate', 'merge', 'when', port('human-gate', 'go')),
+    wire('merge-decode', 'merge', 'decode', 'value', port('merge-records', 'value')),
+    wire('decode-preview', 'decode', 'preview', 'value', mappedPort({ id: 'review', label: '复核来源', pointer: '/simulation', kind: 'record' })),
+  ];
+  return { workflow: { ...workflow, name: '多输入汇合验收', workflowId: 'merge-review', revisionId: 'draft', nodes, edges }, layout: {
+    positions: { sample: { x: 0, y: 347 }, review: { x: 285, y: 8 }, gate: { x: 290, y: 475 },
+      merge: { x: 715, y: 230 }, decode: { x: 1010, y: 230 }, preview: { x: 1410, y: 243 } },
+    notes: { review: '样本复核', merge: '汇合原值、复核结果与审批信号' },
+  } };
+}
 export function addEdge(source: Edge['source'], target: Edge['target'], port: Port): Edge {
   return { id: uid(), source, target, kind: edgeKind(port),
     transfer: port.category === 'artifact' ? { mode: 'reference', version: 'pinned' } : { mode: 'value' },
@@ -86,9 +129,9 @@ function draftComponent(name: string, kind: NodeInstance['kind'], contract: Cont
 export function agentExample(specs: NodeSpec[]): ComponentEntry {
   const agent = specs.find((spec) => spec.implementation.operation === 'mock-agent')!;
   const transform = specs.find((spec) => spec.implementation.operation === 'transform')!;
-  const first = { ...makeNode(agent), id: 'review', label: 'Agent 初审', config: {} };
+  const first = { ...makeNode(agent), id: 'review', config: {} };
   const middle = { ...makeNode(transform), id: 'count', config: {} };
-  const last = { ...makeNode(agent), id: 'verify', label: 'Agent 复核', config: {} };
+  const last = { ...makeNode(agent), id: 'verify', config: {} };
   const graph = {
     nodes: [first, middle, last],
     edges: [
@@ -97,7 +140,8 @@ export function agentExample(specs: NodeSpec[]): ComponentEntry {
     ],
   };
   const entry = draftComponent('双 Agent 评阅', 'agent', agent, graph, {
-    positions: { review: { x: 225, y: 130 }, count: { x: 455, y: 130 }, verify: { x: 685, y: 130 } },
+    positions: { review: { x: 245, y: 135 }, count: { x: 650, y: 135 }, verify: { x: 965, y: 135 } },
+    notes: { review: '初审', verify: '复核' },
   });
   entry.revision.boundaryInputs = agent.inputs.map((port) => ({ portId: port.id, target: { nodeId: first.id, portId: port.id } }));
   entry.revision.boundaryOutputs = agent.outputs.map((port) => ({ portId: port.id, source: { nodeId: last.id, portId: port.id } }));
@@ -121,7 +165,10 @@ export function encapsulate(graph: Graph, layout: Layout, ids: string[], spec: (
   const entry = blankComponent();
   entry.definition.name = '选中节点组件';
   entry.revision.implementation = { type: 'subgraph', graph: { nodes, edges: inner } };
-  entry.layout = { positions: Object.fromEntries(nodes.map(({ id }, index) => [id, layout.positions[id] ?? { x: 230 + index * 220, y: 100 }])) };
+  entry.layout = {
+    positions: Object.fromEntries(nodes.map(({ id }, index) => [id, layout.positions[id] ?? { x: 230 + index * 350, y: 100 }])),
+    notes: Object.fromEntries(Object.entries(layout.notes ?? {}).filter(([id]) => keep.has(id))),
+  };
   for (const node of nodes) {
     const declaration = spec(node);
     if (!declaration) continue;

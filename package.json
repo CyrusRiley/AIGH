@@ -8,7 +8,7 @@
     "check": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
     "start": "node backend/main.ts",
-    "test": "node --test tests/phase1.test.ts tests/phase2.test.ts",
+    "test": "node --test tests/phase1.test.ts tests/phase2.test.ts tests/phase3.test.ts tests/phase4.test.ts",
     "test:browser": "node tests/browser.ts",
     "diagnose": "node scripts/diagnose.ts"
   },
